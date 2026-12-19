@@ -44,11 +44,25 @@ pub fn resolve(ckpt: &Path, mut report: impl FnMut(Message) -> Result<()>) -> Re
     let path = dir.join(name);
     let mut sha = Sha256::new();
     if path.exists() {
-        std::io::copy(&mut File::open(&path)?, &mut sha)?;
+        report(Message::new(
+            format!("Verifying {name}"),
+            format!("Проверка {name}"),
+        ))?;
+        // Avoid thousands of small reads on shared filesystems such as /mnt/c.
+        let mut reader = BufReader::with_capacity(256 * 1024, File::open(&path)?);
+        std::io::copy(&mut reader, &mut sha)?;
         ensure!(
             format!("{:x}", sha.finalize()) == hash,
-            "Invalid SHA-256 for {}. Move it out of the cache and retry.",
-            path.display()
+            Message::new(
+                format!(
+                    "Invalid SHA-256 for {}. Move it out of the cache and retry.",
+                    path.display()
+                ),
+                format!(
+                    "Не совпадает SHA-256 файла {}. Переместите его из кэша и повторите попытку.",
+                    path.display()
+                )
+            )
         );
     } else {
         fs::create_dir_all(dir)?;
