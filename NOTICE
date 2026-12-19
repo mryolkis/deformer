@@ -1,0 +1,27 @@
+DeFormer for Rust
+
+Independent Rust adaptation of the inference code in
+DeFormer, Latent-Based Music Source Separation Beyond Four Stems
+by Or Tal and Yossi Adi.
+Copyright (c) Meta Platforms, Inc. and affiliates.
+All rights reserved.
+
+Upstream source and license
+https://github.com/facebookresearch/DeFormer/tree/5adac7a7b51dab825457565a207fcfaae3d838cd
+https://creativecommons.org/licenses/by-nc/4.0/
+
+Changes include a new Rust implementation using cudarc, cuFFT, cuDNN,
+cuBLASLt and custom CUDA kernels for attention, selective decoding, audio resampling and file I/O, a command-line
+interface, a desktop interface and mix export. This adaptation is distributed
+under CC BY-NC 4.0. See LICENSE. No endorsement by Meta is implied.
+
+The pretrained models are separately distributed by their publisher at
+https://huggingface.co/facebook/DeFormer under CC BY-NC 4.0.
+No pretrained weights are included in these packages.
+
+The application downloads missing NVIDIA runtime libraries from NVIDIA's
+redistribution archives on Windows and NVIDIA's packages on PyPI on Linux.
+These libraries are distributed separately under NVIDIA's terms.
+
+Third-party libraries remain under their respective licenses. The dependency
+versions are pinned in Cargo.lock in the source distribution.
