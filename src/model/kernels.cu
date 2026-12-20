@@ -87,17 +87,17 @@ KERNEL group_norm(const B* x,const float* w,const float* bias,B* y,U c,U swish){
     __shared__ Moments groups[16];
     U lane=threadIdx.x, n=c*TICKS, offset=blockIdx.x*n;
     Moments s={};
-    for(U i=lane;i<n;i+=512)s.add(float(x[offset+i]));
+    for(U i=lane;i<n;i+=blockDim.x)s.add(float(x[offset+i]));
     s.warp();
     if(lane%32==0)groups[lane/32]=s;
     __syncthreads();
     if(lane<32){
-        s=lane<16?groups[lane]:Moments{};
+        s=lane<blockDim.x/32?groups[lane]:Moments{};
         s.warp();
         if(lane==0) groups[0]={s.mean,rsqrtf(s.m2/s.n+1.e-5f),0};
     }
     __syncthreads();
-    for(U i=lane;i<n;i+=512){
+    for(U i=lane;i<n;i+=blockDim.x){
         U k=i/TICKS;
         float a=w[k]*groups[0].m2;
         float b=bias[k]-__fmul_rn(a,groups[0].mean);
@@ -105,10 +105,16 @@ KERNEL group_norm(const B* x,const float* w,const float* bias,B* y,U c,U swish){
         y[offset+i]=B(swish ? v*(1.f/(1.f+expf(-v))) : v);
     }
 }
-// The 256- and 512-channel paths reduce equally sized groups.
+// The vectorized LayerNorm reduces groups of four channels per lane.
 __device__ Moments combine_equal(Moments a,Moments b){
     float d=a.mean-b.mean;
     return {(a.mean+b.mean)*0.5f, fmaf(d*d*a.n,0.5f,a.m2+b.m2),2.f*a.n};
+}
+// At width 768 each of the first two warps has twice as many values
+// as its partner. Match the FP32 multiply-add order of PyTorch's Welford merge.
+__device__ Moments combine_256_128(Moments a,Moments b){
+    float d=a.mean-b.mean;
+    return {fmaf(b.mean,1.f/3,a.mean*(2.f/3)),fmaf(d*d*128.f,2.f/3,a.m2+b.m2),384.f};
 }
 // Both axes visit [window, frequency, time, slot / 2, channel]. Only
 // transpose frequency and time inside each independent window.
@@ -133,41 +139,47 @@ KERNEL layer_norm(Four* even,Four* odd,const Four* w,const Four* bias,B* y,U bas
     U row=base+block;
     Four* x=(row/(freq ? freq : TICKS)%2 ? odd : even)+pair_row(row,freq,slots/2)*(c/4);
     y+=block*c;
-    bool equal=c==256 || c==512;
+    bool full=c==256 || c==512 || c==768 || c<=16;
     Moments s={};
-    Four vals;
-    if(i<c){
-        vals=x[lane];
+    // PyTorch uses four warps. At width 768 the first 64 lanes also
+    // consume channels 512..767 before reducing within the warp.
+    Four vals[2];
+    U count=(i<c)+(c==768 && lane<64);
+    #pragma unroll
+    for(int pass=0;pass<2;pass++)if(pass<count){
+        U j=lane+pass*128;
+        vals[pass]=x[j];
         #pragma unroll
         for(int k=0;k<4;k++){
-            float z=vals.v[k];
+            float z=vals[pass].v[k];
             if(add){
-                z=add_residual(z,y[i+k],round);
-                vals.v[k]=z;
+                z=add_residual(z,y[j*4+k],round);
+                vals[pass].v[k]=z;
             }
-            if(equal){
+            if(full){
                 float d=z-s.mean;
-                s.n+=1.f;
+                s.n=float(pass*4+k+1);
                 s.mean+=d*(1.f/s.n);
                 s.m2+=d*(z-s.mean);
             }else s.add(z);
         }
-        if(add)x[lane]=vals;
+        if(add)x[j]=vals[pass];
     }
     // Preserve the two original reduction trees, including partial warps.
-    if(equal){
+    if(full){
         #pragma unroll
         for(U d=16;d;d>>=1){
-            s=combine_equal(s,{__shfl_down_sync(~0u,s.mean,d),__shfl_down_sync(~0u,s.m2,d),s.n});
+            if(d<c/4)s=combine_equal(s,{__shfl_down_sync(~0u,s.mean,d),__shfl_down_sync(~0u,s.m2,d),s.n});
         }
     }else s.warp();
     if(lane%32==0)groups[lane/32]=s;
     __syncthreads();
     if(lane==0){
         Moments a=groups[0];
-        if(equal){
+        if(full && c>=256){
             Moments b=groups[1];
             if(c==512){a=combine_equal(a,groups[2]);b=combine_equal(b,groups[3]);}
+            if(c==768){a=combine_256_128(a,groups[2]);b=combine_256_128(b,groups[3]);}
             a=combine_equal(a,b);
         }else{
             for(U j=1;j<blockDim.x/32;j++)a.merge(groups[j]);
@@ -175,10 +187,12 @@ KERNEL layer_norm(Four* even,Four* odd,const Four* w,const Four* bias,B* y,U bas
         groups[0]={a.mean,rsqrtf(a.m2/c+1.e-5f),0};
     }
     __syncthreads();
-    if(i<c){
-        Four weight=w[lane], shift=bias[lane];
+    #pragma unroll
+    for(int pass=0;pass<2;pass++)if(pass<count){
+        U j=lane+pass*128;
+        Four weight=w[j], shift=bias[j];
         #pragma unroll
-        for(int k=0;k<4;k++) y[i+k]=B(fmaf(weight.v[k],(vals.v[k]-groups[0].mean)*groups[0].m2,shift.v[k]));
+        for(int k=0;k<4;k++) y[j*4+k]=B(fmaf(weight.v[k],(vals[pass].v[k]-groups[0].mean)*groups[0].m2,shift.v[k]));
     }
 }
 
@@ -302,10 +316,18 @@ __device__ uint4 load_tile(const uint4* src,U row,U col){
           : "=r"(b.x),"=r"(b.y),"=r"(b.z),"=r"(b.w):"r"(addr):"memory");
     return b;
 }
-KERNEL __launch_bounds__(128,4) attention(const uint4* q,U* y,U len,U heads,U dim,float logscale){
+// A nonzero mask is only used with at least 128 bins per slot.
+// Thus a tile of up to 128 consecutive tokens can touch at most two slots.
+__device__ bool unused_tile(U mask,U row,U count,U bins){
+    if(!mask)return false;
+    U first=row/bins%12,last=(row+count-1)/bins%12;
+    return !(mask & ((1u<<first)|(1u<<last)));
+}
+KERNEL __launch_bounds__(128,4) attention(const uint4* q,U* y,U len,U heads,U dim,float logscale,U mask){
     __shared__ uint4 sk[512],sv[512];
     U lane=threadIdx.x%32, r=lane/4,p=lane%4;
     U groups=(len+63)/64;
+    if(unused_tile(mask,blockIdx.x%groups*64,64,len/12))return;
     U head=blockIdx.x/groups, row=blockIdx.x%groups*64+threadIdx.x/32*16+r;
     U start=(head/heads*len*3*heads+head%heads)*8;
     U stride=24*heads;
@@ -342,7 +364,18 @@ KERNEL __launch_bounds__(128,4) attention(const uint4* q,U* y,U len,U heads,U di
         #pragma unroll
         for(int j=0;j<8;j++){
             #pragma unroll
-            for(int i=0;i<4;i++) s[j][i]=__fmul_rn(s[j][i],logscale);
+            for(int i=0;i<4;i++){
+#ifdef NO_TILED_PROJECTIONS
+                // The small model has an 8-wide head. SDPA rounds the
+                // scaled score before converting it to base 2.
+                if(dim==8){
+                    float scaled=__fmul_rn(s[j][i],0.3535533905932738f);
+                    s[j][i]=__fmul_rn(scaled,1.4426950408889634f);
+                    continue;
+                }
+#endif
+                s[j][i]=__fmul_rn(s[j][i],logscale);
+            }
         }
         // All supported sequence lengths are even, including the last tile.
         if(t+64>len){
@@ -517,7 +550,7 @@ KERNEL overlap(const float* x,float* y,U segment,U fft,U hop,U count,float scale
 }
 
 #ifndef NO_TILED_PROJECTIONS
-// QKV and the MLP share a 128-token by 64-channel projection. Each
+// QKV, the MLP and residuals share a 128-token by 64-channel projection. Each
 // warp computes 32 rows, including all 64 channels of an attention head.
 // Stage 32 columns at a time, alternating between two shared tiles.
 template<int rows>
@@ -530,6 +563,7 @@ __device__ void stage_matrix(uint4* dest,const uint4* src,U n,U c,U k){
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"::"r"(addr),"l"(from):"memory");
     }
 }
+template<bool groups_of_four=false>
 __device__ void project_tile(float d[2][8][4],const uint4* x,const uint4* w,U n,U c,U tiles_per_row){
     __shared__ uint4 tiles[2][768];
     U m=threadIdx.x/32*32;
@@ -556,8 +590,11 @@ __device__ void project_tile(float d[2][8][4],const uint4* x,const uint4* w,U n,
             uint4 a[2],b[4];
             #pragma unroll
             for(int i=0;i<2;i++)a[i]=load_tile<false,4>(data,m+i*16+row,col);
+            // For a float4 residual each lane needs two adjacent pairs.
+            // Permute only output channels, never the dot-product axis.
+            U wr=groups_of_four ? (row/2%4)*4+(row/8)*2+row%2 : row;
             #pragma unroll
-            for(int h=0;h<4;h++)b[h]=load_tile<false,4>(data+512,h*16+row,col);
+            for(int h=0;h<4;h++)b[h]=load_tile<false,4>(data+512,h*16+wr,col);
             #pragma unroll
             for(int i=0;i<2;i++){
                 #pragma unroll
@@ -569,11 +606,44 @@ __device__ void project_tile(float d[2][8][4],const uint4* x,const uint4* w,U n,
         }
     }
 }
-KERNEL __launch_bounds__(128,4) mlp_gelu(const uint4* x,const uint4* w,const B* bias,U* y,U n,U c){
+// Time attention projects c -> c. The frequency MLP projects 4c -> c.
+// Round the biased dot product to BF16 before adding it to the FP32 state.
+KERNEL __launch_bounds__(128,4) project_add(const uint4* x,const uint4* w,const B* bias,
+        Four* even,Four* odd,U n,U c,U base,U freq){
+    U tiles=c/64;
     float d[2][8][4]={};
-    project_tile(d,x,w,n,c,c/16);
-    U col=blockIdx.x%(c/16)*64+threadIdx.x%4*2;
-    U start=blockIdx.x/(c/16)*128+threadIdx.x/32*32+threadIdx.x%32/4;
+    project_tile<true>(d,x,w,n,freq?4*c:c,tiles);
+    U col=blockIdx.x%tiles*64+threadIdx.x%4*4;
+    U start=blockIdx.x/tiles*128+threadIdx.x/32*32+threadIdx.x%32/4;
+    U period=freq ? freq : TICKS;
+    #pragma unroll
+    for(int i=0;i<2;i++){
+        #pragma unroll
+        for(int z=0;z<2;z++){
+            U row=start+i*16+z*8;
+            if(row>=n)continue;
+            U r=base+row;
+            Four* target=(r/period%2 ? odd : even)+pair_row(r,freq,6)*(c/4);
+            #pragma unroll
+            for(int j=0;j<4;j++){
+                U k=col+j*16;
+                Four a=target[k/4];
+                #pragma unroll
+                for(int u=0;u<4;u++)
+                    a.v[u]+=float(B(d[i][2*j+u/2][2*z+u%2]+float(bias[k+u])));
+                target[k/4]=a;
+            }
+        }
+    }
+}
+KERNEL __launch_bounds__(128,4) project_linear(const uint4* x,const uint4* w,const B* bias,U* y,
+        U n,U ci,U co,U mask,U freq){
+    U tiles=co/64;
+    if(unused_tile(mask,blockIdx.x/tiles*128,128,freq))return;
+    float d[2][8][4]={};
+    project_tile(d,x,w,n,ci,tiles);
+    U col=blockIdx.x%tiles*64+threadIdx.x%4*2;
+    U start=blockIdx.x/tiles*128+threadIdx.x/32*32+threadIdx.x%32/4;
     #pragma unroll
     for(int i=0;i<2;i++){
         #pragma unroll
@@ -585,7 +655,7 @@ KERNEL __launch_bounds__(128,4) mlp_gelu(const uint4* x,const uint4* w,const B* 
                 U row=start+i*16+z*8;
                 // The original bias addition rounds to BF16 before GELU.
                 float lo=float(B(d[i][h][z*2]+a)),hi=float(B(d[i][h][z*2+1]+b));
-                if(row<n)y[row*2*c+j/2]=pack(gelu(lo),gelu(hi));
+                if(row<n)y[(row*co+j)/2]=ci<co ? pack(gelu(lo),gelu(hi)) : pack(lo,hi);
             }
         }
     }

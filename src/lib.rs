@@ -7,7 +7,7 @@ mod model;
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-use audio::Stereo;
+use audio::{Stereo, hann};
 pub use checkpoint::MODELS;
 use clap::{Parser, ValueEnum};
 use std::collections::HashSet;
@@ -132,24 +132,37 @@ fn starts(n: usize, segment: usize, overlap: f64) -> Vec<usize> {
     offsets
 }
 
-fn hann(segment: usize) -> Vec<f32> {
-    if segment == 176400 {
-        // Fixed periodic Hann coefficients, independent of weights and audio.
-        // Host math libraries round cos differently on different machines.
-        include_bytes!("hann-176400.f32")
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect()
-    } else {
-        (0..segment)
-            .map(|i| {
-                (0.5 - 0.5 * ((std::f32::consts::TAU / segment as f32) * i as f32).cos()).max(0.01)
-            })
-            .collect()
+// Run the network once for identical windows (e.g. loops or silence).
+// The indices replay their results in the original overlap-add order.
+fn window_batch(
+    audio: &[[f32; 2]],
+    offsets: &[usize],
+    segment: usize,
+    limit: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let len = segment.min(audio.len());
+    let samples = |start: usize| audio[start..start + len].as_flattened();
+    let mut unique = Vec::with_capacity(limit);
+    let mut indices = Vec::with_capacity(limit);
+    for &start in offsets {
+        let window = samples(start);
+        if let Some(i) = unique.iter().position(|&s| {
+            samples(s)
+                .iter()
+                .zip(window)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        }) {
+            indices.push(i);
+        } else {
+            // stft transfers a contiguous range. Bound it even after a long loop.
+            if unique.len() == limit || start - offsets[0] > (limit - 1) * segment {
+                break;
+            }
+            indices.push(unique.len());
+            unique.push(start);
+        }
     }
+    (unique, indices)
 }
 
 impl Job {
@@ -237,23 +250,13 @@ impl Job {
         };
         check()?;
         prepare_cuda(cancel, &mut report)?;
-        let backend = "CUDA";
-        let path = checkpoint::resolve(&self.ckpt, |message| {
+        let model = model::Gpu::load(&self.ckpt, |message| {
             report(Progress {
                 message,
                 fraction: 0.,
             });
             check()
         })?;
-        report(Progress {
-            message: Message::new(
-                format!("Loading {} · {backend}", path.display()),
-                format!("Загрузка {} · {backend}", path.display()),
-            ),
-            fraction: 0.,
-        });
-        check()?;
-        let model = model::Gpu::load(&path)?;
         let seg = model.cfg.segment;
         let window = hann(seg);
 
@@ -270,16 +273,18 @@ impl Job {
             let mut sums: Vec<Stereo> = vec![vec![[0.; 2]; n]; outputs.len()];
             let total = self.inputs.len();
             let batch_size = model.batch_size(self.batch_size.min(offsets.len()))?;
-            for (batch, chunk) in offsets.chunks(batch_size).enumerate() {
+            let mut done = 0;
+            while done < offsets.len() {
                 check()?;
-                let done = batch * batch_size;
+                let (batch, indices) = window_batch(&audio, &offsets[done..], seg, batch_size);
+                let chunk = &offsets[done..done + indices.len()];
                 let range = if chunk.len() == 1 {
                     (done + 1).to_string()
                 } else {
                     format!("{}–{}", done + 1, done + chunk.len())
                 };
                 let message = format!(
-                    "[{}/{}] {} · {backend} · {range}/{}",
+                    "[{}/{}] {} · CUDA · {range}/{}",
                     index + 1,
                     total,
                     input.file_name().unwrap().to_string_lossy(),
@@ -294,12 +299,15 @@ impl Job {
                     })
                 };
                 progress(0.);
-                let spec = model.stft(&audio, chunk)?;
+                let spec = model.stft(&audio, &batch)?;
                 let results = model.forward(spec, &ids, &check, progress)?;
                 check()?;
                 let frames = model.istft(results)?;
                 // Accumulate in the original window and stem order, including for a mix.
-                for (&start, stems) in chunk.iter().zip(frames.chunks_exact(seg * ids.len())) {
+                let stride = seg * ids.len();
+                for (&start, i) in chunk.iter().zip(indices) {
+                    check()?;
+                    let stems = &frames[i * stride..(i + 1) * stride];
                     for (i, stem) in stems.chunks_exact(seg).enumerate() {
                         let acc = &mut sums[if self.mix { 0 } else { i }];
                         for ((out, sample), &w) in acc[start..].iter_mut().zip(stem).zip(&window) {
@@ -311,6 +319,7 @@ impl Job {
                         *dst += w;
                     }
                 }
+                done += chunk.len();
             }
             for (mut stem, file) in sums.into_iter().zip(files) {
                 check()?;

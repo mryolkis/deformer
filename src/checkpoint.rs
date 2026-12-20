@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use half::bf16;
 use repugnant_pickle::{SequenceType as Seq, Value as V, ops::PickleOp};
 use sha2::{Digest, Sha256};
 
@@ -31,8 +32,15 @@ pub const MODELS: [(&str, &str, &str); 4] = [
     ),
 ];
 
+pub fn official(ckpt: &Path) -> Option<(&'static str, &'static str)> {
+    MODELS
+        .iter()
+        .find(|(id, _, _)| ckpt == Path::new(id))
+        .map(|&(_, name, hash)| (name, hash))
+}
+
 pub fn resolve(ckpt: &Path, mut report: impl FnMut(Message) -> Result<()>) -> Result<PathBuf> {
-    let Some(&(_, name, hash)) = MODELS.iter().find(|(id, _, _)| ckpt == Path::new(id)) else {
+    let Some((name, hash)) = official(ckpt) else {
         ensure!(
             ckpt.is_file(),
             "Checkpoint not found: {}. Use s, m, paper, paper-adv or a local .pt file.",
@@ -247,7 +255,29 @@ fn storage<'a>(v: &'a V<'a>) -> Result<(&'a str, usize)> {
     Ok((key, n))
 }
 
-type Weight = (String, Vec<f32>);
+pub enum Tensor {
+    Bf16(Vec<bf16>),
+    Fp32(Vec<f32>),
+}
+type Weight = (String, Tensor);
+
+// Convert directly from little-endian checkpoint bytes to the precision
+// used on the GPU. Only one weight and a reusable read buffer live on the CPU.
+fn read_tensor<T>(
+    reader: &mut impl Read,
+    buf: &mut [[u8; 4]],
+    n: usize,
+    convert: impl Fn(f32) -> T,
+) -> Result<Vec<T>> {
+    let mut data = Vec::with_capacity(n);
+    while data.len() < n {
+        let count = buf.len().min(n - data.len());
+        let chunk = &mut buf[..count];
+        reader.read_exact(chunk.as_flattened_mut())?;
+        data.extend(chunk.iter().map(|&v| convert(f32::from_le_bytes(v))));
+    }
+    Ok(data)
+}
 
 pub fn load(path: &Path) -> Result<(Config, impl Iterator<Item = Result<Weight>>)> {
     let mut zip = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
@@ -292,23 +322,20 @@ pub fn load(path: &Path) -> Result<(Config, impl Iterator<Item = Result<Weight>>
             n,
         ));
     }
+    let mut buf = vec![[0u8; 4]; 128 * 1024];
     let weights = entries.into_iter().map(move |(name, entry, n)| {
         let mut reader = zip.by_name(&entry)?;
         ensure!(
             reader.size() == (n * 4) as u64,
             "Bad storage size for {name}"
         );
-        let mut data = vec![0u8; n * 4];
-        reader.read_exact(&mut data)?;
-        Ok((
-            name,
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(f32::from_le_bytes)
-                .collect(),
-        ))
+        let data =
+            if !name.contains("norm") && (name.ends_with(".bias") || name.ends_with(".weight")) {
+                Tensor::Bf16(read_tensor(&mut reader, &mut buf, n, bf16::from_f32)?)
+            } else {
+                Tensor::Fp32(read_tensor(&mut reader, &mut buf, n, |v| v)?)
+            };
+        Ok((name, data))
     });
     Ok((cfg, weights))
 }

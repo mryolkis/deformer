@@ -34,12 +34,34 @@ fn window_starts_cover_short_exact_and_unaligned_tails() {
 }
 
 #[test]
+fn repeated_windows_keep_their_positions_and_exact_samples() {
+    let mut frames = vec![[0.; 2]; 36];
+    frames[7][1] = -0.;
+    frames[15][1] = -0.;
+    frames[35][0] = 0.5;
+    let offsets = starts(frames.len(), 4, 0.);
+    assert_eq!(
+        window_batch(&frames, &offsets, 4, 2),
+        (vec![0, 4], vec![0, 1, 0, 1, 0, 0, 0, 0])
+    );
+    // Do not upload a long run of identical windows just to include its tail.
+    assert_eq!(
+        window_batch(&frames, &offsets[4..], 4, 2),
+        (vec![16], vec![0; 4])
+    );
+    assert_eq!(window_batch(&frames[..2], &[0], 4, 1), (vec![0], vec![0]));
+}
+
+#[test]
 fn read_checkpoint_without_cuda() -> Result<()> {
     let mut weights = 0;
     let (cfg, tensors) = checkpoint::load(Path::new("tests/fixtures/tiny.pt"))?;
     for tensor in tensors {
         let (_, values) = tensor?;
-        assert!(values.iter().all(|v| v.is_finite()));
+        match values {
+            checkpoint::Tensor::Bf16(t) => assert!(t.iter().all(|v| v.is_finite())),
+            checkpoint::Tensor::Fp32(t) => assert!(t.iter().all(|v| v.is_finite())),
+        }
         weights += 1;
     }
     assert_eq!(cfg.dims, [4, 8, 16]);
@@ -193,14 +215,76 @@ fn cancellation_does_not_write_output() -> Result<()> {
     Ok(())
 }
 
+fn hash_floats(values: &[f32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for x in values {
+        hash.update(x.to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
 #[test]
-fn periodic_hann_table_matches_window() {
+fn periodic_hann_matches_pytorch() {
     let w = hann(176400);
     assert_eq!(w.len(), 176400);
+    assert_eq!(
+        hash_floats(&w),
+        "07ca383cd549df7bee2c936a98a87ce57b111761264cad2cd33635f2dbc6ea1b"
+    );
+    assert_eq!(
+        hash_floats(&hann(1024)),
+        "6691a9dc5c2d2406d5ce2212a5663c38589ec704e5002fd492990b4b3c64da2d"
+    );
     for (i, &v) in w.iter().enumerate() {
         let angle = std::f64::consts::TAU * i as f64 / 176400.;
         assert!((v as f64 - (0.5 - 0.5 * angle.cos()).max(0.01)).abs() < 4e-7);
     }
+}
+
+#[test]
+fn resampling_matches_torchaudio() -> Result<()> {
+    // 200123 * 147 / 160 rounds down to an integer before torch.ceil.
+    let rounded = audio::resample(vec![[0.; 2]; 200123], 48000, RATE);
+    assert_eq!(rounded.len(), 183863);
+    let (input, rate) = audio::read(Path::new("tests/fixtures/mix.wav"))?;
+    let model = audio::resample(input, rate, RATE);
+    assert_eq!(model.len(), 2036);
+    assert_eq!(
+        hash_floats(model.as_flattened()),
+        "6a88b59f073deac11c5da7eb945fbcc9a6bbaca3c04e57e9d5dc7ded56b503fe"
+    );
+    let output = audio::resample(model, RATE, rate);
+    assert_eq!(
+        hash_floats(output.as_flattened()),
+        "3ffa2abf6c23dc233bdb29246e64ddd71f61a778b72bf8eb3ab530ce17e1cd28"
+    );
+    // Impulses expose the small nonzero coefficients beyond the main lobe.
+    let mut impulses = vec![[0.; 2]; 2000];
+    impulses[0][0] = 1.;
+    impulses[1999][1] = -1.;
+    assert_eq!(
+        hash_floats(audio::resample(impulses, 32000, RATE).as_flattened()),
+        "ec3fd95158e1b4e461494e0f09bc5da680ea71077383fe8d168c925dc73edf0c"
+    );
+    // A final negative tail tap underflows to -0 in the first channel.
+    let mut quiet = vec![[0.; 2]; 500];
+    quiet[166][0] = -1e-30;
+    let first = audio::resample(quiet, 48000, RATE)[0];
+    assert_eq!(first.map(f32::to_bits), [(-0_f32).to_bits(), 0]);
+    // Both integer ratios end with an incomplete group of eight frames.
+    let frames: Stereo = (0..1115)
+        .map(|i| [((i % 37) - 18) as f32 / 64., ((i % 53) - 26) as f32 / 32.])
+        .collect();
+    assert_eq!(
+        hash_floats(audio::resample(frames.clone(), 22050, RATE).as_flattened()),
+        "aee21f42e08863ba8b16780017f70fa75a62a3214659539e4eb9332404eed459"
+    );
+    assert_eq!(
+        hash_floats(audio::resample(frames, RATE, 22050).as_flattened()),
+        "f5008a75dee93aa2089c2ee690e222820e82937a3700ec42046f0b32625d6bd1"
+    );
+    Ok(())
 }
 
 // Hash interleaved little-endian float32 samples in slot order. WAV tags are excluded.
@@ -223,29 +307,77 @@ fn sample_hash(dir: &Path, rate: u32, frames: u32) -> Result<String> {
 #[test]
 #[ignore = "requires CUDA and official DeFormer-S weights"]
 fn exact_s_reference() -> Result<()> {
+    check_pytorch_reference(
+        "s",
+        "940dad0dc02848ce28f1e9f7ed69be25f2a40cd9fbb4a23284dce9a0e53309cb",
+        "abfbbbf1d1f7b3d709d40618675e36e3517f94fe8ce18e782e8e12e611adc299",
+    )
+}
+
+#[test]
+#[ignore = "requires CUDA and official DeFormer-M weights"]
+fn exact_m_reference() -> Result<()> {
+    check_pytorch_reference(
+        "m",
+        "7a0fb68c30d12b23cad6ac03ceb3ef2a0985450f9d2cee8af80ead3c2a48eaf0",
+        "536e10fa4539e30b6782718de43f73dc4efe8a30fccadb8287fb49b4b86ab973",
+    )
+}
+
+// Original deformer.Separator, PyTorch 2.5.1+cu121, batch size 1, RTX 4070.
+fn check_pytorch_reference(model: &str, expected: &str, resampled: &str) -> Result<()> {
     let out = tempfile::tempdir()?;
     let mut job = Job::parse_from([
         "deformer",
         "tests/fixtures/s.wav",
+        "tests/fixtures/mix.wav",
         "--ckpt",
-        "models/deformer_s.pt",
+        &format!("models/deformer_{model}.pt"),
     ]);
     job.out = out.path().into();
     job.run(&AtomicBool::new(false), |_| {})?;
+    assert_eq!(sample_hash(&out.path().join("s"), 44100, 176400)?, expected);
     assert_eq!(
-        sample_hash(&out.path().join("s"), 44100, 176400)?,
-        "940dad0dc02848ce28f1e9f7ed69be25f2a40cd9fbb4a23284dce9a0e53309cb"
+        sample_hash(&out.path().join("mix"), 48000, 2215)?,
+        resampled
     );
-    // A partial decoder batch still pads the overlapping band to 12 slots.
-    // Check both the padding and a different slot order against the full run.
-    job.stems = vec!["vocals".into(), "drums".into()];
-    job.out = out.path().join("selected");
+    // Two distinct windows and one repeat. Exercise both ends of the mask,
+    // a partial decoder batch and a different slot order against the full run.
+    let (tone, _) = audio::read(&job.inputs[0])?;
+    let (short, rate) = audio::read(&job.inputs[1])?;
+    let mut middle = audio::resample(short, rate, RATE);
+    let len = middle.len();
+    middle.resize(tone.len(), [0.; 2]);
+    let track = out.path().join("selected.wav");
+    audio::write(
+        &track,
+        &[&tone[..], &middle, &tone].concat(),
+        RATE,
+        Format::Wav,
+        false,
+    )?;
+    job.inputs = vec![track];
+    job.overlap = 0.;
+    job.stems = ["strings", "vocals", "drums"].map(String::from).to_vec();
     job.run(&AtomicBool::new(false), |_| {})?;
     for stem in &job.stems {
-        let file = format!("s/{stem}.wav");
-        assert!(
-            std::fs::read(job.out.join(&file))? == std::fs::read(out.path().join(&file))?,
-            "Selected {stem} differs from the full decode"
+        let read = |dir| audio::read(&job.out.join(format!("{dir}/{stem}.wav"))).map(|p| p.0);
+        let selected = read("selected")?;
+        let n = tone.len();
+        assert_eq!(selected.len(), 3 * n);
+        let hash = hash_floats(read("s")?.as_flattened());
+        assert_eq!(hash_floats(selected[..n].as_flattened()), hash, "{stem}");
+        assert_eq!(
+            hash_floats(selected[2 * n..].as_flattened()),
+            hash,
+            "{stem}"
+        );
+        let short = audio::resample(selected[n..n + len].to_vec(), RATE, rate);
+        let expected = read("mix")?;
+        assert_eq!(
+            hash_floats(short[..expected.len()].as_flattened()),
+            hash_floats(expected.as_flattened()),
+            "{stem}"
         );
     }
     Ok(())
@@ -253,13 +385,9 @@ fn exact_s_reference() -> Result<()> {
 
 // These hashes come from the original Rust CUDA backend on an RTX 4070.
 #[test]
-#[ignore = "requires CUDA and official M, Paper and Paper-Adv weights"]
+#[ignore = "requires CUDA and official Paper and Paper-Adv weights"]
 fn exact_cuda_references() -> Result<()> {
     for (model, expected) in [
-        (
-            "m",
-            "06941b32ca1713566ea5d229fd76208f5cb51726c8cd11f6a200f95d734e8a4f",
-        ),
         (
             "paper",
             "f075ba137805661b1dcd749572d7d1d1120dff849f4a874ddf1ec56ad6f2e95f",
@@ -316,14 +444,10 @@ fn exact_tiny_cuda_reference() -> Result<()> {
     let mut job = example(out.path());
     job.stems.clear();
     job.run(&AtomicBool::new(false), |_| {})?;
-    // Only the 1024-sample test window uses the host's cosf. Keep the
-    // pre-optimization reference for each OS, including its rounding.
-    let expected = if cfg!(target_os = "linux") {
-        "412ad401b61f1bd8769cef23db2ff7f64585c1d1bf90f3e02e5126ecb01fb407"
-    } else {
-        "0d043f23f2f9f15c6b5cdfd4a091eb8673ba1fb8ac2a907993e08c9347f85e02"
-    };
-    assert_eq!(sample_hash(&out.path().join("mix"), 48000, 2215)?, expected);
+    assert_eq!(
+        sample_hash(&out.path().join("mix"), 48000, 2215)?,
+        sample_hash(Path::new("tests/fixtures/cuda"), 48000, 2215)?
+    );
     Ok(())
 }
 
@@ -339,7 +463,13 @@ fn batched_windows_match_serial_with_overlap_and_resampling() -> Result<()> {
         .map(|i| [(i % 37) as f32 / 64., (i % 53) as f32 / -64.])
         .collect::<Stereo>();
     audio::write(&input, &samples, 48000, Format::Wav, false)?;
-    job.inputs = vec![input];
+    // At 50% overlap this loop alternates two windows before a distinct
+    // tail. Batch 1 computes each window, larger batches can reuse both.
+    let repeated = out.path().join("loop.wav");
+    let mut cycle = samples[..1024].repeat(5);
+    cycle.truncate(cycle.len() - 13);
+    audio::write(&repeated, &cycle, RATE, Format::Wav, false)?;
+    job.inputs = vec![input, repeated];
     job.stems = ["strings", "vocals", "bass", "wind", "drums"]
         .map(String::from)
         .to_vec();
@@ -352,17 +482,19 @@ fn batched_windows_match_serial_with_overlap_and_resampling() -> Result<()> {
             progress = p.fraction;
         })?;
         assert_eq!(progress, 1.);
-        for stem in &job.stems {
-            let file = format!("long/{stem}.wav");
-            let path = job.out.join(&file);
-            let wav = hound::WavReader::open(&path)?;
-            assert_eq!(wav.spec().sample_rate, 48000);
-            assert_eq!(wav.duration() as usize, samples.len());
-            if batch > 1 {
-                assert!(
-                    std::fs::read(path)? == std::fs::read(out.path().join("1").join(file))?,
-                    "Batch {batch} changed {stem}"
-                );
+        for (dir, sr, len) in [("long", 48000, samples.len()), ("loop", RATE, cycle.len())] {
+            for stem in &job.stems {
+                let file = format!("{dir}/{stem}.wav");
+                let path = job.out.join(&file);
+                let wav = hound::WavReader::open(&path)?;
+                assert_eq!(wav.spec().sample_rate, sr);
+                assert_eq!(wav.duration() as usize, len);
+                if batch > 1 {
+                    assert!(
+                        std::fs::read(path)? == std::fs::read(out.path().join("1").join(&file))?,
+                        "Batch {batch} changed {file}"
+                    );
+                }
             }
         }
     }

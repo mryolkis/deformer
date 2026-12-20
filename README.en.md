@@ -24,11 +24,13 @@ The [official weights](https://huggingface.co/facebook/DeFormer) are downloaded 
 
 ## Audio and GPU memory
 
-The app reads mono or stereo WAV, FLAC, MP3, Ogg Vorbis and M4A with AAC. Output is stereo, with the original sample rate and decoded frame count. Use 32-bit float WAV to preserve peaks above 0 dBFS. The 24-bit FLAC export clips values outside the PCM range.
+The app reads mono or stereo WAV, FLAC, MP3, Ogg Vorbis and M4A with AAC. Output is stereo at the original sample rate. Recordings at 44.1 kHz retain every frame. For other rates, torchaudio’s float32 length rounding can trim a few frames from long tracks. Use 32-bit float WAV to preserve peaks above 0 dBFS. The 24-bit FLAC export clips values outside the PCM range.
 
-All four official models use 4-second windows at 44.1 kHz. With the default 50% overlap, four windows cover up to 10 seconds of audio. **Advanced → Windows per batch** sets a limit of 1–16 windows. The default is 4. The app lowers the limit based on available GPU memory before processing each file.
+All four official models use 4-second windows at 44.1 kHz. With the default 50% overlap, four windows cover up to 10 seconds of audio. **Advanced → Windows per batch** sets a limit of 1–16 windows. The default is 4. The app lowers the limit based on available GPU memory before processing each file. Within a batch, the network processes bit-identical windows once and reuses their outputs in the original overlap-add order.
 
 If memory is tight, set the batch size to **1**. On an RTX 4070, a 10-second test with all 12 stems peaked at 1,211 MiB for S and 1,819 MiB for M at batch size 1. With four windows those peaks rose to 4,063 and 5,919 MiB. Results vary by hardware and workload. See the [benchmark report in Russian](BENCHMARK.md) for measurements and the limits of bitwise comparisons with PyTorch.
+
+On the test RTX 4070, DeFormer-M matched the original PyTorch 2.5.1+cu121 separator bit for bit across 108 WAV files from nine inputs (54,677,592 float32 samples). Three inputs also matched PyTorch 2.6.0+cu124 with its version of cuFFT. Use the same cuFFT version for both runs. A different cuFFT can change the input spectrum. The [reference tests](tests/fixtures/README.md) cover all 12 outputs of S and M at 44.1 and 48 kHz.
 
 ## Command line
 

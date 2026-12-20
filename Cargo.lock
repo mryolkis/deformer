@@ -779,7 +779,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "deformer"
-version = "0.1.1-rc.4"
+version = "0.1.1-rc.5"
 dependencies = [
  "anyhow",
  "clap",

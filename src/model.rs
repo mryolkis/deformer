@@ -1,11 +1,13 @@
 //! DeFormer inference on NVIDIA GPUs. All kernels share a CUDA stream.
 use self::attention::Sequence;
-use crate::checkpoint::{self, Config};
+use crate::Message;
+use crate::checkpoint::{self, Config, Tensor};
 use anyhow::{Context, Result, ensure};
 use cudarc::{
     cublaslt::CudaBlasLT,
     cudnn::{ConvBackwardData, ConvForward, Cudnn, sys::*},
     driver::*,
+    nvrtc,
 };
 use cudnnTensorFormat_t::{CUDNN_TENSOR_NCHW as NCHW, CUDNN_TENSOR_NHWC as NHWC};
 use half::bf16 as B;
@@ -48,51 +50,75 @@ mod attention;
 mod encoder;
 mod spectral;
 
-impl Gpu {
-    pub fn load(path: &Path) -> Result<Self> {
-        let (cfg, weights) = checkpoint::load(path)?;
-        let t = cfg.frames();
-        let mut options = vec!["--std=c++17".into()];
-        // No layer this narrow can use a 32-column projection tile.
-        if cfg.width < 32 && cfg.dims.iter().all(|&c| c < 32) {
-            options.push("-DNO_TILED_PROJECTIONS".into());
+fn compile(t: usize, tiled: bool) -> Result<nvrtc::Ptx> {
+    let source = format!("#define TICKS {t}u\n{}", include_str!("model/kernels.cu"));
+    let mut opts = nvrtc::CompileOptions {
+        arch: Some("compute_80"),
+        options: vec!["--std=c++17".into()],
+        ..Default::default()
+    };
+    if !tiled {
+        opts.options.push("-DNO_TILED_PROJECTIONS".into());
+    }
+    // Older system installations can precede the bundled NVRTC on PATH.
+    opts.options.push("--split-compile=4".into());
+    match nvrtc::compile_ptx_with_opts(&source, opts.clone()) {
+        Err(nvrtc::CompileError::CompileError { nvrtc: err, .. })
+            if err.0 == nvrtc::sys::nvrtcResult::NVRTC_ERROR_INVALID_OPTION =>
+        {
+            opts.options.pop();
+            nvrtc::compile_ptx_with_opts(&source, opts)
         }
-        // Compile from the checkpoint metadata on the CPU while the
-        // main thread initializes CUDA and streams the weights to the GPU.
+        result => result,
+    }
+    .map_err(|e| anyhow::anyhow!("NVRTC: {e}"))
+}
+
+impl Gpu {
+    pub fn load(ckpt: &Path, mut report: impl FnMut(Message) -> Result<()>) -> Result<Self> {
         std::thread::scope(|scope| {
-            let compiler = scope.spawn(|| {
-                let source = format!("#define TICKS {t}u\n{}", include_str!("model/kernels.cu"));
-                cudarc::nvrtc::compile_ptx_with_opts(
-                    source,
-                    cudarc::nvrtc::CompileOptions {
-                        arch: Some("compute_80"),
-                        options,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| anyhow::anyhow!("NVRTC: {e}"))
+            // All official checkpoints share one kernel configuration. Compile
+            // it while verifying the file, before reading any of its contents.
+            const FRAMES: usize = 174;
+            let compiler =
+                checkpoint::official(ckpt).map(|_| scope.spawn(|| compile(FRAMES, true)));
+            // Driver and cuBLAS startup are independent of checkpoint I/O.
+            let gpu = scope.spawn(|| -> Result<_> {
+                let stream = CudaContext::new(0)?.default_stream();
+                let lt = CudaBlasLT::new(stream.clone())?;
+                Ok((stream, lt))
             });
-            let ctx = CudaContext::new(0)?;
-            let stream = ctx.default_stream();
-            let lt = CudaBlasLT::new(stream.clone())?;
+            let path = checkpoint::resolve(ckpt, &mut report)?;
+            report(Message::new(
+                format!("Loading {} · CUDA", path.display()),
+                format!("Загрузка {} · CUDA", path.display()),
+            ))?;
+            let (cfg, weights) = checkpoint::load(&path)?;
+            let t = cfg.frames();
+            let tiled = cfg.width >= 32 || cfg.dims.iter().any(|&c| c >= 32);
+            let compiler = if let Some(compiler) = compiler {
+                ensure!(
+                    t == FRAMES && tiled,
+                    "Unexpected official model configuration"
+                );
+                compiler
+            } else {
+                scope.spawn(move || compile(t, tiled))
+            };
+            let (stream, lt) = gpu
+                .join()
+                .map_err(|_| anyhow::anyhow!("CUDA initialization panicked"))??;
+            stream.context().bind_to_thread()?;
             let dnn = Cudnn::new(stream.clone())?;
             let mut low = HashMap::new();
             let mut high = HashMap::new();
             for weight in weights {
-                let (name, a) = weight?;
-                if !name.contains("norm") && (name.ends_with(".bias") || name.ends_with(".weight"))
-                {
-                    let b: Vec<_> = a.into_iter().map(B::from_f32).collect();
-                    ensure!(
-                        low.insert(name.clone(), stream.clone_htod(&b)?).is_none(),
-                        "Duplicate weight {name}"
-                    );
-                } else {
-                    ensure!(
-                        high.insert(name.clone(), stream.clone_htod(&a)?).is_none(),
-                        "Duplicate weight {name}"
-                    );
-                }
+                let (name, tensor) = weight?;
+                let duplicate = match tensor {
+                    Tensor::Bf16(v) => low.insert(name.clone(), stream.clone_htod(&v)?).is_some(),
+                    Tensor::Fp32(v) => high.insert(name.clone(), stream.clone_htod(&v)?).is_some(),
+                };
+                ensure!(!duplicate, "Duplicate weight {name}");
             }
             let mut f = cfg.fft / 2 + 1;
             let mut bands = Vec::new();
@@ -107,7 +133,7 @@ impl Gpu {
             let ptx = compiler
                 .join()
                 .map_err(|_| anyhow::anyhow!("NVRTC compiler panicked"))??;
-            let module = ctx.load_module(ptx)?;
+            let module = stream.context().load_module(ptx)?;
             Ok(Self {
                 cfg,
                 t,
@@ -406,6 +432,8 @@ impl Gpu {
             &(w as u32)
         );
         let mut x = [even, odd];
+        ensure!(ids.iter().all(|&k| k < 12));
+        let selected = ids.iter().fold(0u32, |mask, &k| mask | (1 << k));
         let total = (batch * (self.cfg.layers + ids.len() * skips.len())) as f32;
         let mut done = 0;
         for i in 0..self.cfg.layers {
@@ -416,7 +444,7 @@ impl Gpu {
                 &mut x,
                 Sequence::Frequency {
                     bins: f,
-                    last: i + 1 == self.cfg.layers,
+                    output_mask: (i + 1 == self.cfg.layers).then_some(selected),
                 },
                 w,
                 &format!("{p}.freq_attn"),
@@ -433,7 +461,6 @@ impl Gpu {
         for window in packed.as_view().chunks_exact(state_size) {
             for &k in ids {
                 check()?;
-                ensure!(k < 12);
                 let mut slot = unsafe { self.stream.alloc::<B>(slot_size)? };
                 run!(
                     self,
@@ -492,8 +519,21 @@ impl Gpu {
 #[test]
 #[ignore = "requires a CUDA GPU and official S weights"]
 fn benchmark_s() -> Result<()> {
+    benchmark("s")
+}
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CUDA GPU and official M weights"]
+fn benchmark_m() -> Result<()> {
+    benchmark("m")
+}
+#[cfg(test)]
+fn benchmark(model: &str) -> Result<()> {
     crate::prepare_cuda(&std::sync::atomic::AtomicBool::new(false), |_| {})?;
-    let g = Gpu::load(Path::new("models/deformer_s.pt"))?;
+    let g = Gpu::load(
+        Path::new(&format!("models/deformer_{model}.pt")),
+        |_| Ok(()),
+    )?;
     let (a, sr) = crate::audio::read(Path::new("tests/fixtures/s.wav"))?;
     ensure!(a.len() == 176400 && sr == 44100);
     let mut x = g.stft(&a, &[0])?.pop().unwrap();

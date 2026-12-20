@@ -171,7 +171,7 @@ impl Gpu {
             self,
             "group_norm",
             n / (c * self.t),
-            512,
+            if c * self.t < 512 { 32 } else { 512 },
             x,
             self.f(&format!("{p}.weight"), c)?,
             self.f(&format!("{p}.bias"), c)?,

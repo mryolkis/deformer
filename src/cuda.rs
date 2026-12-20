@@ -3,6 +3,7 @@ mod packages;
 
 use crate::{Message, Progress};
 use anyhow::{Context, Result, ensure};
+use cudarc::driver::{result, sys::CUdevice_attribute};
 use packages::PACKAGES;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -217,12 +218,23 @@ pub fn prepare_cuda(cancel: &AtomicBool, mut report: impl FnMut(Progress)) -> Re
         unsafe { cudarc::driver::sys::is_culib_present() },
         Message::new("Install the NVIDIA driver.", "Установите драйвер NVIDIA")
     );
-    let device = cudarc::driver::CudaContext::new(0).context(Message::new(
-        "Could not access the NVIDIA GPU",
-        "Не удалось открыть видеокарту NVIDIA",
-    ))?;
+    // Query the device before downloading. Creating and releasing its primary
+    // context here would make the model initialize the same context twice.
+    let major = result::init()
+        .and_then(|()| result::device::get(0))
+        .and_then(|device| unsafe {
+            // The driver returned a valid device ordinal in the preceding call.
+            result::device::get_attribute(
+                device,
+                CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+            )
+        })
+        .context(Message::new(
+            "Could not access the NVIDIA GPU",
+            "Не удалось открыть видеокарту NVIDIA",
+        ))?;
     ensure!(
-        device.compute_capability()?.0 >= 8,
+        major >= 8,
         Message::new(
             "BF16 requires an NVIDIA GPU with compute capability 8.0 or higher.",
             "Для BF16 требуется NVIDIA с compute capability от 8.0",

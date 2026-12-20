@@ -5,7 +5,7 @@ pub(super) enum Sequence<'a> {
     Time,
     Frequency {
         bins: usize,
-        last: bool,
+        output_mask: Option<u32>,
     },
     Fusion {
         round: bool,
@@ -103,12 +103,19 @@ impl Gpu {
     ) -> Result<()> {
         // The two buffers hold alternating slots in De-Mix and the two
         // input streams in a fusion block.
-        let last = matches!(sequence, Sequence::Frequency { last: true, .. });
-        let (len, period, freq, round) = match sequence {
-            Sequence::Time => (12 * self.t, self.t, 0, false),
-            Sequence::Frequency { bins, .. } => (12 * bins, bins, bins as u32, false),
-            Sequence::Fusion { round, .. } => (2 * self.t, self.t, 0, round),
+        let (len, period, freq, round, outputs) = match sequence {
+            Sequence::Time => (12 * self.t, self.t, 0, false, None),
+            Sequence::Frequency { bins, output_mask } => {
+                (12 * bins, bins, bins as u32, false, output_mask)
+            }
+            Sequence::Fusion { round, .. } => (2 * self.t, self.t, 0, round, None),
         };
+        // Only the final frequency pass has no later cross-slot interactions.
+        // Keep all keys and values. Skip whole query and MLP tiles when possible.
+        let last = outputs.is_some();
+        let mask = outputs
+            .filter(|&m| m != 0xfff && period >= 128)
+            .unwrap_or(0);
         let slots = len / period;
         let [even, odd] = x;
         let size = even.len() + odd.len();
@@ -155,7 +162,13 @@ impl Gpu {
         } else {
             capacity / dim * 64 * 3
         };
-        let mut projection = unsafe { self.stream.alloc::<B>(output)? };
+        let mut projection = if mask == 0 {
+            unsafe { self.stream.alloc::<B>(output)? }
+        } else {
+            // The final projections leave whole tiles unwritten, but the
+            // residual and LayerNorm still read both members of a slot pair.
+            self.stream.alloc_zeros::<B>(output)?
+        };
         // Paper's last six frequency-attention rows need their own cuBLASLt
         // reduction in every window, even in the middle of a batch.
         let group = if paper_freq { self.t } else { rows };
@@ -176,7 +189,11 @@ impl Gpu {
                     self,
                     "layer_norm",
                     tokens,
-                    (c / 4).next_multiple_of(32) as u32,
+                    if c == 768 {
+                        128
+                    } else {
+                        (c / 4).next_multiple_of(32) as u32
+                    },
                     &mut *even,
                     &mut *odd,
                     self.f(&format!("{path}.norm.weight"), c)?,
@@ -243,31 +260,73 @@ impl Gpu {
                 &(len as u32),
                 &(heads as u32),
                 &(dim as u32),
-                &scale
+                &scale,
+                &mask
             );
             let mut delta = projection.slice_mut(..n);
-            self.linear_into(norm.slice(..), &format!("{p}.out"), c, c, &mut delta)?;
-            if let Some(p) = mlp {
-                project(&mut delta, p, true)?;
-                if c.is_multiple_of(32) {
+            // In these projections only the MLP expansion uses GELU. The
+            // last frequency pass can skip unused tiles in all three matrices.
+            let tiled_output = slots == 12 && matches!(c, 512 | 768);
+            let linear = |input: CudaView<'_, B>,
+                          name: &str,
+                          ci: usize,
+                          co: usize,
+                          y: &mut CudaViewMut<'_, B>|
+             -> Result<()> {
+                if tiled_output || (ci < co && ci.is_multiple_of(32)) {
                     run!(
                         self,
-                        "mlp_gelu",
-                        tokens.div_ceil(128) * (c / 16),
+                        "project_linear",
+                        tokens.div_ceil(128) * (co / 64),
                         128,
-                        &delta.slice(..),
-                        self.b(&format!("{p}.mlp.0.weight"), 4 * c * c)?,
-                        self.b(&format!("{p}.mlp.0.bias"), 4 * c)?,
-                        &mut a,
+                        &input,
+                        self.b(&format!("{name}.weight"), ci * co)?,
+                        self.b(&format!("{name}.bias"), co)?,
+                        y,
                         &(tokens as u32),
-                        &(c as u32)
+                        &(ci as u32),
+                        &(co as u32),
+                        &mask,
+                        &freq
                     );
                 } else {
-                    self.linear_into(delta.slice(..), &format!("{p}.mlp.0"), c, c * 4, &mut a)?;
-                    run!(self, "activate", blocks(n), 256, &mut a, &(n as u32));
+                    self.linear_into(input, name, ci, co, y)?;
+                    if ci < co {
+                        run!(self, "activate", blocks(n), 256, y, &(n as u32));
+                    }
                 }
-                self.linear_into(a.slice(..), &format!("{p}.mlp.2"), 4 * c, c, &mut delta)?;
+                Ok(())
+            };
+            let out = format!("{p}.out");
+            let (input, path, ci) = if let Some(p) = mlp {
+                linear(norm.slice(..), &out, c, c, &mut delta)?;
+                project(&mut delta, p, true)?;
+                linear(delta.slice(..), &format!("{p}.mlp.0"), c, 4 * c, &mut a)?;
+                (a.slice(..), format!("{p}.mlp.2"), 4 * c)
+            } else {
+                (a.slice(..n), out, c)
+            };
+            // S and M can add the projected tile directly to the state. The
+            // final frequency block still needs both rows together for packing.
+            if tiled_output && !last {
+                run!(
+                    self,
+                    "project_add",
+                    tokens.div_ceil(128) * (c / 64),
+                    128,
+                    &input,
+                    self.b(&format!("{path}.weight"), ci * c)?,
+                    self.b(&format!("{path}.bias"), c)?,
+                    &mut *even,
+                    &mut *odd,
+                    &(tokens as u32),
+                    &(c as u32),
+                    &base,
+                    &freq
+                );
+                continue;
             }
+            linear(input, &path, ci, c, &mut delta)?;
             let delta = delta.slice(..);
             if let Sequence::Fusion { pair, .. } = &mut sequence {
                 ensure!(pair.len() == size);
